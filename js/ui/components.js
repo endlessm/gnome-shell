@@ -3,6 +3,8 @@ import * as Main from './main.js';
 export class ComponentManager {
     constructor() {
         this._allComponents = {};
+        this._pendingComponents = {};
+        this._activeComponents = new Set();
         this._enabledComponents = [];
 
         Main.sessionMode.connect('updated', () => {
@@ -39,22 +41,43 @@ export class ComponentManager {
         if (Main.sessionMode.isLocked)
             return null;
 
-        const constructor = await this._importComponent(name);
-        component = new constructor();
-        this._allComponents[name] = component;
-        return component;
+        /* The import is asynchronous, so the session mode may change again
+         * while it is pending. Share one in-flight creation per component,
+         * otherwise a second instance would be created (e.g. a second
+         * NetworkAgent failing to export its D-Bus interface). */
+        this._pendingComponents[name] ??= (async () => {
+            try {
+                const constructor = await this._importComponent(name);
+                const instance = new constructor();
+                this._allComponents[name] = instance;
+                return instance;
+            } finally {
+                delete this._pendingComponents[name];
+            }
+        })();
+
+        return this._pendingComponents[name];
     }
 
     async _enableComponent(name) {
         const component = await this._ensureComponent(name);
-        if (component)
+
+        /* The session mode may have changed while the component was being
+         * created; don't enable it if it is no longer wanted. Concurrent
+         * callers share the same instance, so only enable it once. */
+        if (component &&
+            Main.sessionMode.components.includes(name) &&
+            !this._activeComponents.has(name)) {
+            this._activeComponents.add(name);
             component.enable();
+        }
     }
 
     _disableComponent(name) {
         const component = this._allComponents[name];
         if (component == null)
             return;
+        this._activeComponents.delete(name);
         component.disable();
     }
 }
